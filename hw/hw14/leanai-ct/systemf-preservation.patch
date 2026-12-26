@@ -1,0 +1,551 @@
+diff --git a/sci/ct/Ct/StlcData.md b/sci/ct/Ct/StlcData.md
+index 7c1400f..4855d46 100644
+--- a/sci/ct/Ct/StlcData.md
++++ b/sci/ct/Ct/StlcData.md
+@@ -99,8 +99,8 @@ flowchart TD
+ - 只有 `unit` / `bool` / `arr` / `prod` / `sum`，沒有遞迴型別、`nat`、`fix`
+ - `sum` 的消除子要求分支是函式（`l : A → C`），而非帶綁定子的 `case`
+ - 沒有型別推演（`infer`）；`lam` 仍需型別標註
+-- System F 已另開 [`SystemF.md`](SystemF.md)（目前做到 progress）
+-- 未完成：System F 的 preservation、強正規化、參數性定理
++- System F 已另開 [`SystemF.md`](SystemF.md)（progress 與 preservation 均已證）
++- 未完成：強正規化、參數性定理
+ 
+ ## 練習
+ 
+diff --git a/sci/ct/Ct/StlcFix.md b/sci/ct/Ct/StlcFix.md
+index dd20e67..00603c9 100644
+--- a/sci/ct/Ct/StlcFix.md
++++ b/sci/ct/Ct/StlcFix.md
+@@ -111,7 +111,7 @@ theorem loop_step2 : Step (.app (.lam .unit (.var 0)) loop) (⋯ 更大 ⋯)
+ flowchart TD
+     STLC["Stlc.lean<br/>正規化（無 fix）"] -->|"加資料型別"| D["StlcData.lean"]
+     STLC -->|"加 let / fix"| F["StlcFix.lean<br/>型別安全但不正規化"]
+-    STLC -->|"加多型"| SF["SystemF.lean<br/>progress（第 1 版）"]
++    STLC -->|"加多型"| SF["SystemF.lean<br/>progress + preservation"]
+ ```
+ 
+ ## 7. 限制與延伸
+diff --git a/sci/ct/Ct/SystemF.lean b/sci/ct/Ct/SystemF.lean
+index f6748d2..3285697 100644
+--- a/sci/ct/Ct/SystemF.lean
++++ b/sci/ct/Ct/SystemF.lean
+@@ -1,5 +1,5 @@
+ /-
+-# SystemF — explicit System F（顯式多型 λ 演算）：型別安全（進展性）
++# SystemF — explicit System F（顯式多型 λ 演算）：型別安全
+ 
+ 在 `Ct.Stlc` 的基礎上加入 **型別抽象** 與 **型別套用**：
+ 
+@@ -10,13 +10,14 @@
+ 型別判斷 `HasTy Δ Γ t A` 的 `Δ` 是「目前作用中的型別變數個數」，
+ `Γ` 是項變數的型別環境。
+ 
+-本檔（第 1 版）先建立 **語法、型別判斷、語意、典型形式（canonical forms）
+-與進展性（progress）**。進展性 **不需要** 型別替換引理，因為
+-`tapp (tlam t) B` 只有在 `tlam t` 是值時才需要 canonical form 判斷，
+-而那由 `tlam` 直接給出。
++本檔（第 2 版）證明完整的 **型別安全**：
+ 
+-保持性（preservation）需要型別替換引理 `HasTy Δ Γ t A → HasTy Δ Γ (substTyTm 0 B t) (substTy 0 B A)`，
+-留待第 2 版。
++* `progress`：封閉良型項要不是值，要不能再走一步
++* `preservation`：歸約保持型別（關鍵是型別替換引理 `substTy_typed`）
++* `type_safety`：兩者合起來，良型封閉項歸約任意多步都不會卡住
++
++第 1 版的 `substTyTm` 與 `subst` 各有一個 de Bruijn 索引錯誤，使 preservation
++在該定義下**不成立**；`namespace V1` 保留舊定義與兩個機器檢驗的反例。
+ -/
+ 
+ namespace Ct
+@@ -61,11 +62,21 @@ def substTy (k : Nat) (B : Ty) : Ty → Ty
+ 
+ /-! ## 項層：型別替換、項變數移位與替換 -/
+ 
+-/-- 把項中所有註解型別的變數 k 換成 B。 -/
++/-- 把項中所有註解型別裡索引 ≥ c 的自由型別變數加一。 -/
++def shiftTyTm (c : Nat) : Tm → Tm
++  | .var i => .var i
++  | .unit => .unit
++  | .lam A t => .lam (shiftTy c A) (shiftTyTm c t)
++  | .app t u => .app (shiftTyTm c t) (shiftTyTm c u)
++  | .tlam t => .tlam (shiftTyTm (c + 1) t)
++  | .tapp t A => .tapp (shiftTyTm c t) (shiftTy c A)
++
++/-- 把項中所有註解型別的變數 k 換成 B。
++`lam` 只綁定項變數，因此進入 `lam` 時型別索引 k 不變；只有 `tlam` 才加一。 -/
+ def substTyTm (k : Nat) (B : Ty) : Tm → Tm
+   | .var i => .var i
+   | .unit => .unit
+-  | .lam A t => .lam (substTy k B A) (substTyTm (k + 1) (shiftTy 0 B) t)
++  | .lam A t => .lam (substTy k B A) (substTyTm k B t)
+   | .app t u => .app (substTyTm k B t) (substTyTm k B u)
+   | .tlam t => .tlam (substTyTm (k + 1) (shiftTy 0 B) t)
+   | .tapp t A => .tapp (substTyTm k B t) (substTy k B A)
+@@ -79,13 +90,14 @@ def shift (c : Nat) : Tm → Tm
+   | .tlam t => .tlam (shift c t)
+   | .tapp t A => .tapp (shift c t) A
+ 
+-/-- 把項變數 k 換成 s；高於 k 的變數減一。 -/
++/-- 把項變數 k 換成 s；高於 k 的變數減一。
++進入 `tlam` 時多了一個型別變數，所以 s 的型別註解要跟著移位。 -/
+ def subst (k : Nat) (s : Tm) : Tm → Tm
+   | .var i => if i == k then s else if i < k then .var i else .var (i - 1)
+   | .unit => .unit
+   | .lam A t => .lam A (subst (k + 1) (shift 0 s) t)
+   | .app t u => .app (subst k s t) (subst k s u)
+-  | .tlam t => .tlam (subst k s t)
++  | .tlam t => .tlam (subst k (shiftTyTm 0 s) t)
+   | .tapp t A => .tapp (subst k s t) A
+ 
+ /-! ## 語意 -/
+@@ -168,6 +180,269 @@ theorem progress_gen {Δ : Nat} {Γ : Ctx} {t : Tm} {A : Ty} (d : HasTy Δ Γ t
+ theorem progress {t : Tm} {A : Ty} (d : HasTy 0 [] t A) : Value t ∨ ∃ t', Step t t' :=
+   progress_gen d rfl
+ 
++/-! ## 型別層的交換引理
++
++de Bruijn 表示法的核心：移位與替換彼此如何交換。五條都對型別 `A` 歸納，
++變數情形只剩索引的線性算術。 -/
++
++theorem shiftTy_shiftTy (A : Ty) : ∀ c d, c ≤ d →
++    shiftTy (d + 1) (shiftTy c A) = shiftTy c (shiftTy d A) := by
++  induction A with
++  | var n => intro c d h; grind [shiftTy]
++  | unit => intros; rfl
++  | arr A B iA iB => intro c d h; simp [shiftTy, iA c d h, iB c d h]
++  | all A iA => intro c d h; simp [shiftTy, iA (c + 1) (d + 1) (by omega)]
++
++/-- 先在 k 處插入變數、再把它換掉，等於什麼都沒做。 -/
++theorem substTy_shiftTy (A : Ty) : ∀ k B, substTy k B (shiftTy k A) = A := by
++  induction A with
++  | var n => intro k B; grind [shiftTy, substTy]
++  | unit => intros; rfl
++  | arr A C iA iC => intro k B; simp [shiftTy, substTy, iA, iC]
++  | all A iA => intro k B; simp [shiftTy, substTy, iA]
++
++/-- 替換在移位的外側（`k ≤ c`）。 -/
++theorem shiftTy_substTy_le (A : Ty) : ∀ k c B, k ≤ c →
++    shiftTy c (substTy k B A) = substTy k (shiftTy c B) (shiftTy (c + 1) A) := by
++  induction A with
++  | var n => intro k c B h; grind [shiftTy, substTy]
++  | unit => intros; rfl
++  | arr A C iA iC => intro k c B h; simp [shiftTy, substTy, iA k c B h, iC k c B h]
++  | all A iA =>
++    intro k c B h
++    simp [shiftTy, substTy, iA (k + 1) (c + 1) _ (by omega), shiftTy_shiftTy B 0 c (by omega)]
++
++/-- 替換在移位的內側（`c ≤ k`）。 -/
++theorem shiftTy_substTy_ge (A : Ty) : ∀ k c B, c ≤ k →
++    shiftTy c (substTy k B A) = substTy (k + 1) (shiftTy c B) (shiftTy c A) := by
++  induction A with
++  | var n => intro k c B h; grind [shiftTy, substTy]
++  | unit => intros; rfl
++  | arr A C iA iC => intro k c B h; simp [shiftTy, substTy, iA k c B h, iC k c B h]
++  | all A iA =>
++    intro k c B h
++    simp [shiftTy, substTy, iA (k + 1) (c + 1) _ (by omega), shiftTy_shiftTy B 0 c (by omega)]
++
++/-- 替換與替換的交換律（`j ≤ k`）。 -/
++theorem substTy_substTy (A : Ty) : ∀ j k B C, j ≤ k →
++    substTy k C (substTy j B A)
++      = substTy j (substTy k C B) (substTy (k + 1) (shiftTy j C) A) := by
++  induction A with
++  | var n =>
++    intro j k B C h
++    have hc := substTy_shiftTy C j (substTy k C B)
++    grind [substTy]
++  | unit => intros; rfl
++  | arr A D iA iD => intro j k B C h; simp [substTy, iA j k B C h, iD j k B C h]
++  | all A iA =>
++    intro j k B C h
++    simp [substTy, iA (j + 1) (k + 1) _ _ (by omega), shiftTy_shiftTy C 0 j (by omega),
++      shiftTy_substTy_ge B k 0 C (by omega)]
++
++/-! ## 項變數的弱化 -/
++
++theorem shift_typed {Δ : Nat} {Γ : Ctx} {t : Tm} {B : Ty} (d : HasTy Δ Γ t B) :
++    ∀ (Γ1 Γ2 : Ctx) (A : Ty), Γ = Γ1 ++ Γ2 →
++      HasTy Δ (Γ1 ++ A :: Γ2) (shift Γ1.length t) B := by
++  induction d with
++  | @var _ _ i _ h =>
++    intro Γ1 Γ2 A e
++    subst e
++    simp only [shift]
++    split <;> refine HasTy.var ?_ <;> grind
++  | unit => intros; exact HasTy.unit
++  | lam _ ih =>
++    intro Γ1 Γ2 A e
++    exact HasTy.lam (ih (_ :: Γ1) Γ2 A (by simp [e]))
++  | app _ _ i1 i2 =>
++    intro Γ1 Γ2 A e
++    exact HasTy.app (i1 Γ1 Γ2 A e) (i2 Γ1 Γ2 A e)
++  | tlam _ ih =>
++    intro Γ1 Γ2 A e
++    have := ih (Γ1.map (shiftTy 0)) (Γ2.map (shiftTy 0)) (shiftTy 0 A) (by simp [e])
++    exact HasTy.tlam (by simpa using this)
++  | tapp _ ih =>
++    intro Γ1 Γ2 A e
++    exact HasTy.tapp (ih Γ1 Γ2 A e)
++
++/-! ## 型別變數的弱化 -/
++
++theorem shiftTy_typed {Δ : Nat} {Γ : Ctx} {t : Tm} {A : Ty} (d : HasTy Δ Γ t A) :
++    ∀ c, HasTy (Δ + 1) (Γ.map (shiftTy c)) (shiftTyTm c t) (shiftTy c A) := by
++  induction d with
++  | var h => intro c; exact HasTy.var (by simp [h])
++  | unit => intro c; exact HasTy.unit
++  | lam _ ih => intro c; exact HasTy.lam (ih c)
++  | app _ _ i1 i2 => intro c; exact HasTy.app (i1 c) (i2 c)
++  | @tlam Δ Γ t A _ ih =>
++    intro c
++    refine HasTy.tlam ?_
++    have e : (Γ.map (shiftTy c)).map (shiftTy 0)
++        = (Γ.map (shiftTy 0)).map (shiftTy (c + 1)) := by
++      simp [Function.comp_def, shiftTy_shiftTy _ 0 c (Nat.zero_le c)]
++    rw [e]
++    exact ih (c + 1)
++  | @tapp Δ Γ t A B _ ih =>
++    intro c
++    rw [shiftTy_substTy_le A 0 c B (Nat.zero_le c)]
++    exact HasTy.tapp (ih c)
++
++/-! ## 項替換引理 -/
++
++theorem subst_typed {Δ : Nat} {Γ : Ctx} {t : Tm} {B : Ty} (d : HasTy Δ Γ t B) :
++    ∀ (Γ1 Γ2 : Ctx) (A : Ty) (s : Tm), Γ = Γ1 ++ A :: Γ2 → HasTy Δ (Γ1 ++ Γ2) s A →
++      HasTy Δ (Γ1 ++ Γ2) (subst Γ1.length s t) B := by
++  induction d with
++  | @var _ _ i _ h =>
++    intro Γ1 Γ2 A s e hs
++    subst e
++    simp only [subst]
++    split
++    · next hi =>
++      have hi : i = Γ1.length := by simpa using hi
++      subst hi
++      simp at h
++      subst h
++      exact hs
++    · split <;> refine HasTy.var ?_ <;> grind
++  | unit => intros; exact HasTy.unit
++  | lam _ ih =>
++    intro Γ1 Γ2 A s e hs
++    exact HasTy.lam (ih (_ :: Γ1) Γ2 A _ (by simp [e]) (shift_typed hs [] (Γ1 ++ Γ2) _ rfl))
++  | app _ _ i1 i2 =>
++    intro Γ1 Γ2 A s e hs
++    exact HasTy.app (i1 Γ1 Γ2 A s e hs) (i2 Γ1 Γ2 A s e hs)
++  | tlam _ ih =>
++    intro Γ1 Γ2 A s e hs
++    have := ih (Γ1.map (shiftTy 0)) (Γ2.map (shiftTy 0)) (shiftTy 0 A) (shiftTyTm 0 s)
++      (by simp [e]) (by simpa using shiftTy_typed hs 0)
++    exact HasTy.tlam (by simpa using this)
++  | tapp _ ih =>
++    intro Γ1 Γ2 A s e hs
++    exact HasTy.tapp (ih Γ1 Γ2 A s e hs)
++
++/-- 單一項替換：`A :: Γ ⊢ t : B` 且 `Γ ⊢ s : A`，則 `Γ ⊢ t[s] : B`。 -/
++theorem subst0 {Δ : Nat} {Γ : Ctx} {A B : Ty} {t s : Tm}
++    (d : HasTy Δ (A :: Γ) t B) (e : HasTy Δ Γ s A) : HasTy Δ Γ (subst 0 s t) B :=
++  subst_typed d [] Γ A s rfl e
++
++/-! ## 型別替換引理（第 1 版缺少的關鍵一步） -/
++
++theorem substTy_typed_gen {Δ' : Nat} {Γ : Ctx} {t : Tm} {A : Ty} (d : HasTy Δ' Γ t A) :
++    ∀ (Δ k : Nat) (C : Ty), Δ' = Δ + 1 →
++      HasTy Δ (Γ.map (substTy k C)) (substTyTm k C t) (substTy k C A) := by
++  induction d with
++  | var h => intro Δ k C _; exact HasTy.var (by simp [h])
++  | unit => intros; exact HasTy.unit
++  | lam _ ih => intro Δ k C e; exact HasTy.lam (ih Δ k C e)
++  | app _ _ i1 i2 => intro Δ k C e; exact HasTy.app (i1 Δ k C e) (i2 Δ k C e)
++  | @tlam Δ0 Γ t A _ ih =>
++    intro Δ k C e
++    refine HasTy.tlam ?_
++    have e' : (Γ.map (substTy k C)).map (shiftTy 0)
++        = (Γ.map (shiftTy 0)).map (substTy (k + 1) (shiftTy 0 C)) := by
++      simp [Function.comp_def, shiftTy_substTy_ge _ k 0 C (Nat.zero_le k)]
++    rw [e']
++    exact ih (Δ + 1) (k + 1) (shiftTy 0 C) (by omega)
++  | @tapp Δ0 Γ t A B _ ih =>
++    intro Δ k C e
++    rw [substTy_substTy A 0 k B C (Nat.zero_le k)]
++    exact HasTy.tapp (ih Δ k C e)
++
++/-- 型別替換引理：`Δ+1; ↑Γ ⊢ t : A` 則 `Δ; Γ ⊢ t[B] : A[B]`。 -/
++theorem substTy_typed {Δ : Nat} {Γ : Ctx} {t : Tm} {A : Ty}
++    (d : HasTy (Δ + 1) (Γ.map (shiftTy 0)) t A) (B : Ty) :
++    HasTy Δ Γ (substTyTm 0 B t) (substTy 0 B A) := by
++  have := substTy_typed_gen d Δ 0 B rfl
++  simpa [Function.comp_def, substTy_shiftTy] using this
++
++/-! ## 保持性與型別安全 -/
++
++/-- 保持性（subject reduction）：歸約保持型別，對任意 `Δ`、`Γ` 成立。 -/
++theorem preservation {t t' : Tm} (s : Step t t') :
++    ∀ {Δ : Nat} {Γ : Ctx} {A : Ty}, HasTy Δ Γ t A → HasTy Δ Γ t' A := by
++  induction s with
++  | beta A' b v _ =>
++    intro Δ Γ A d
++    cases d with
++    | app dl dv => cases dl with
++      | lam db => exact subst0 db dv
++  | appL _ ih => intro Δ Γ A d; cases d with
++    | app dt du => exact HasTy.app (ih dt) du
++  | appR _ _ ih => intro Δ Γ A d; cases d with
++    | app dt du => exact HasTy.app dt (ih du)
++  | tappBeta b B => intro Δ Γ A d; cases d with
++    | tapp dt => cases dt with
++      | tlam db => exact substTy_typed db B
++  | tappCong B _ ih => intro Δ Γ A d; cases d with
++    | tapp dt => exact HasTy.tapp (ih dt)
++
++/-- 多步歸約。 -/
++inductive Steps : Tm → Tm → Prop
++  | refl (t : Tm) : Steps t t
++  | head {t u v : Tm} : Step t u → Steps u v → Steps t v
++
++/-- 型別安全：良型封閉項不論走幾步，得到的項要不是值，要不還能再走。 -/
++theorem type_safety {t t' : Tm} {A : Ty} (d : HasTy 0 [] t A) (s : Steps t t') :
++    Value t' ∨ ∃ u, Step t' u := by
++  induction s with
++  | refl => exact progress d
++  | head h _ ih => exact ih (preservation h d)
++
++/-! ## 第 1 版定義的反例
++
++舊定義下 preservation 為假，所以問題不在「證明太長」，而在定義。 -/
++
++namespace V1
++
++/-- 舊的型別替換：進入 `lam` 時誤把 k 加一。 -/
++def substTyTm (k : Nat) (B : Ty) : Tm → Tm
++  | .var i => .var i
++  | .unit => .unit
++  | .lam A t => .lam (substTy k B A) (substTyTm (k + 1) (shiftTy 0 B) t)
++  | .app t u => .app (substTyTm k B t) (substTyTm k B u)
++  | .tlam t => .tlam (substTyTm (k + 1) (shiftTy 0 B) t)
++  | .tapp t A => .tapp (substTyTm k B t) (substTy k B A)
++
++/-- 舊的項替換：進入 `tlam` 時沒有移位 s 的型別註解。 -/
++def subst (k : Nat) (s : Tm) : Tm → Tm
++  | .var i => if i == k then s else if i < k then .var i else .var (i - 1)
++  | .unit => .unit
++  | .lam A t => .lam A (subst (k + 1) (shift 0 s) t)
++  | .app t u => .app (subst k s t) (subst k s u)
++  | .tlam t => .tlam (subst k s t)
++  | .tapp t A => .tapp (subst k s t) A
++
++/-- 反例一：`(Λα. λx:α. λy:α. x)[unit]` 型別是 `unit → unit → unit`，
++舊的型別替換卻留下 `λx:unit. λy:α₀. x`，不再是這個型別。 -/
++theorem substTyTm_breaks_preservation :
++    HasTy 0 [] (.tapp (.tlam (.lam (.var 0) (.lam (.var 0) (.var 1)))) .unit)
++      (.arr .unit (.arr .unit .unit)) ∧
++    ¬ HasTy 0 [] (V1.substTyTm 0 .unit (.lam (.var 0) (.lam (.var 0) (.var 1))))
++      (.arr .unit (.arr .unit .unit)) := by
++  constructor
++  · exact HasTy.tapp (A := .arr (.var 0) (.arr (.var 0) (.var 0)))
++      (HasTy.tlam (HasTy.lam (HasTy.lam (HasTy.var rfl))))
++  · intro d
++    simp only [V1.substTyTm] at d
++    cases d with
++    | lam d => cases d
++
++/-- 反例二：在 `Λβ` 之下代入含自由型別變數 α 的值，α 會被 β 捕獲。 -/
++theorem subst_breaks_preservation :
++    let v : Tm := .lam (.var 0) (.var 0)
++    let T : Ty := .arr (.var 0) (.var 0)
++    HasTy 1 [] (.app (.lam T (.tlam (.var 0))) v) (.all (shiftTy 0 T)) ∧
++    ¬ HasTy 1 [] (V1.subst 0 v (.tlam (.var 0))) (.all (shiftTy 0 T)) := by
++  constructor
++  · exact HasTy.app (HasTy.lam (HasTy.tlam (HasTy.var rfl))) (HasTy.lam (HasTy.var rfl))
++  · intro d
++    simp only [V1.subst] at d
++    cases d with
++    | tlam d => cases d
++
++end V1
++
+ /-! ## 示範：多型恆等函式 -/
+ 
+ /-- `Λα. λx:α. x : ∀α. α → α`。 -/
+@@ -195,7 +470,13 @@ theorem idAtUnit_step_typed : HasTy 0 [] (.lam .unit (.var 0)) (.arr .unit .unit
+ 
+ /-! ## 公理依賴 -/
+ 
++/-- 同一個例子在新定義下正確化簡。 -/
++example : substTyTm 0 .unit (.lam (.var 0) (.lam (.var 0) (.var 1)))
++    = .lam .unit (.lam .unit (.var 1)) := rfl
++
+ #print axioms progress
++#print axioms preservation
++#print axioms type_safety
+ 
+ end SystemF
+ 
+diff --git a/sci/ct/Ct/SystemF.md b/sci/ct/Ct/SystemF.md
+index dd195f7..b81e5ee 100644
+--- a/sci/ct/Ct/SystemF.md
++++ b/sci/ct/Ct/SystemF.md
+@@ -1,4 +1,4 @@
+-# SystemF.lean — explicit System F 與型別安全（進展性）
++# SystemF.lean — explicit System F 與型別安全
+ 
+ > 對應程式：[`Ct/SystemF.lean`](SystemF.lean)
+ > （在 `Ct.Stlc.lean` 的 `unit` / `arr` 之上，加入型別抽象與型別套用）
+@@ -58,7 +58,7 @@ inductive Step : Tm → Tm → Prop
+ 型別套用只有在遇到 `tlam`（值）時才化簡，否則用 `tappCong` 化簡被套用的項。
+ `substTyTm 0 B t` 把 `t` 中所有型別註解裡的變數 0 換成 `B`。
+ 
+-## 4. 典型形式與進展性（本版重點）
++## 4. 典型形式與進展性
+ 
+ 進展性 **不需要** 型別替換引理：
+ 
+@@ -86,21 +86,46 @@ flowchart TD
+ 
+ 因為 `tlam` **是值**，`canonical_all` 幾乎是定義展開，`tappBeta` 立即適用。
+ 
+-## 5. 為何保持性留到第 2 版
++## 5. 保持性（第 2 版）
+ 
+-保持性（preservation）在 `tappBeta` 情形需要**型別替換引理**：
++### 5.1 第 1 版的定義有兩個錯誤
+ 
+-$$
+-\Gamma \vdash t : A \;\Longrightarrow\;
+-\Gamma \vdash \mathrm{substTyTm}(0, B, t) : \mathrm{substTy}(0, B, A).
+-$$
++保持性原本標為「待補」，但在第 1 版的定義下它**不成立**：
++
++| 函數 | 第 1 版 | 問題 | 修正 |
++|---|---|---|---|
++| `substTyTm` 的 `lam` | `substTyTm (k + 1) (shiftTy 0 B) t` | `lam` 只綁定項變數，不該移動型別索引 | `substTyTm k B t` |
++| `subst` 的 `tlam` | `subst k s t` | 進入 `Λ` 後，`s` 的自由型別變數會被捕獲 | `subst k (shiftTyTm 0 s) t` |
++
++反例一：`(Λα. λx:α. λy:α. x)[unit] : unit → unit → unit`，舊定義走一步得到
++`λx:unit. λy:α₀. x`，內層註解沒有換掉，型別改變了。
+ 
+-證明它需要
++反例二：把 `λx:α₀. x` 代入 `Λβ. □`，舊定義下 `α₀` 會變成指向 `β`。
+ 
+-* 型別層的 renaming / substitution lemma（`shiftTy` 與 `substTy` 的交互）
+-* 項層 `substTyTm` 與 `shiftTy` 交換的 composition 引理（處理 `tlam` / `lam` 進入時 `Δ+1`）
++兩者都在 `namespace V1` 由 Lean 檢驗：`substTyTm_breaks_preservation`、
++`subst_breaks_preservation`。
++
++### 5.2 證明結構
++
++```mermaid
++flowchart TD
++    C["shiftTy／substTy 的五條交換律"] --> SH["shiftTy_typed<br/>型別弱化"]
++    C --> ST["substTy_typed<br/>型別替換引理"]
++    W["shift_typed<br/>項弱化"] --> S["subst_typed<br/>項替換引理"]
++    SH --> S
++    S --> P["preservation：beta"]
++    ST --> P2["preservation：tappBeta"]
++```
++
++型別替換引理：
++
++$$
++\Delta+1;\ {\uparrow}\Gamma \vdash t : A \;\Longrightarrow\;
++\Delta;\ \Gamma \vdash t[B] : A[B]
++$$
+ 
+-這些留待第 2 版；本版先確立語法、型別系統與進展性。
++`type_safety` 把 `progress` 與 `preservation` 合起來：良型封閉項歸約任意多步後，
++要不是值，要不還能再走一步。
+ 
+ ## 6. 示範：多型恆等函式
+ 
+@@ -115,14 +140,12 @@ def idPoly : Tm := .tlam (.lam (.var 0) (.var 0))
+ 
+ ## 7. 限制與延伸
+ 
+-- 本版只證明 **progress**；preservation 待第 2 版（需型別替換引理）
+ - 沒有 `fix`、遞迴型別、`nat`
+ - 沒有型別推演；`lam` 仍需型別標註
+ - 未做：parametricity（參數性定理）、強正規化
+ 
+ ## 練習
+ 
+-1. 證明型別層的 `shiftTy`／`substTy` 交換引理
+-2. 完成 `substTyTm 0 B t` 的保持性，補上第 2 版的 `preservation`
+-3. 加入 `pack` / `unpack`（existential type，`∃α. A`）
+-4. 探討 `tapp` 的值形式：若採用 call-by-name，`Value` 與 `Step` 如何改變？
++1. 為 `HasTy` 加上「註解型別的變數都小於 `Δ`」的良構條件，證明它也被歸約保持
++2. 加入 `pack` / `unpack`（existential type，`∃α. A`）
++3. 探討 `tapp` 的值形式：若採用 call-by-name，`Value` 與 `Step` 如何改變？
+diff --git a/sci/ct/README.md b/sci/ct/README.md
+index d566463..0051bc3 100644
+--- a/sci/ct/README.md
++++ b/sci/ct/README.md
+@@ -29,7 +29,7 @@ flowchart LR
+         STLC["Stlc<br/>progress + preservation"]
+         DATA["StlcData<br/>bool/積/和"]
+         FIX["StlcFix<br/>let/fix，良型發散"]
+-        SF["SystemF<br/>∀ 型別（progress）"]
++        SF["SystemF<br/>∀ 型別（progress + preservation）"]
+         STLC --> DATA & FIX
+         STLC --> SF
+     end
+@@ -247,7 +247,7 @@ flowchart TD
+ | [`Stlc`](Ct/Stlc.md) | `unit`、`arr` | progress、preservation、`infer` 健全+完備 | 最小完整案例；型別推演演算法與邏輯系統恰好一致 |
+ | [`StlcData`](Ct/StlcData.md) | `bool`/`ite`、積、和 | progress、preservation | 每種消除子配一個 canonical form；`case` 分支是函式的 de Bruijn 技巧 |
+ | [`StlcFix`](Ct/StlcFix.md) | `let`、`fix` | progress、preservation | **型別安全 ≠ 終止**：`fix` 是不動點規則 `t : A → A ⟹ fix t : A` |
+-| [`SystemF`](Ct/SystemF.md) | `Λα.`、`t [B]`、`∀α.` | progress（第 1 版） | 型別變數 de Bruijn + 型別深度 `Δ`；`tapp` 的 result 型別是型別替換 |
++| [`SystemF`](Ct/SystemF.md) | `Λα.`、`t [B]`、`∀α.` | progress、preservation、`type_safety` | 型別變數 de Bruijn + 型別深度 `Δ`；`tapp` 的 result 型別是型別替換 |
+ 
+ **`StlcFix` 的教訓**：`loop := fix (λx:unit. x) : unit` 是良型的，卻永不停
+ （call-by-value 下 `(λx.x) loop` 必須先求值發散的參數，項不斷長大）。
+@@ -263,9 +263,9 @@ flowchart TD
+ | tapp : HasTy Δ Γ t (.all A) → HasTy Δ Γ (.tapp t B) (substTy 0 B A)
+ ```
+ 
+-`progress` 已證（`axioms: [propext]`）；`preservation` 需要**型別替換引理**
+-（`substTyTm 0 B t` 保持型別），其證明需要 `shiftTy`／`substTy` 的
+-composition 引理，尚待補上——見 [`SystemF.md`](Ct/SystemF.md) §5。
++`progress` 與 `preservation` 都已證。`preservation` 的關鍵是**型別替換引理**
++`substTy_typed`，它依賴五條 `shiftTy`／`substTy` 交換律。第 1 版的兩個 de Bruijn
++索引錯誤會使 preservation 不成立，反例保留在 `namespace V1`——見 [`SystemF.md`](Ct/SystemF.md) §5。
+ 
+ ### 4.3 公理依賴
+ 
+@@ -274,7 +274,7 @@ composition 引理，尚待補上——見 [`SystemF.md`](Ct/SystemF.md) §5。
+ | 定理 | axioms |
+ |---|---|
+ | `Stlc.progress`、`StlcFix.progress`、`SystemF.progress` | `propext` |
+-| `Stlc.preservation`、`StlcData.preservation`、`StlcFix.preservation` | `propext, Classical.choice, Quot.sound` |
++| `Stlc.preservation`、`StlcData.preservation`、`StlcFix.preservation`、`SystemF.preservation` | `propext, Classical.choice, Quot.sound` |
+ 
+ `Classical.choice` 只出現在證明內部用到古典推理的地方（如反證），
+ **不影響**定義的可計算性——所有 `def` 都是純粹的結構遞迴。
+@@ -340,7 +340,7 @@ theorem sat_iff (K : FinKS S) (f : Formula S) (s : S) :
+ | `Ct.Stlc` | [`Stlc.lean`](Ct/Stlc.lean) | [`Stlc.md`](Ct/Stlc.md) | STLC 型別安全 + 推演 | `progress`、`preservation`、`infer_sound`/`complete` |
+ | `Ct.StlcData` | [`StlcData.lean`](Ct/StlcData.lean) | [`StlcData.md`](Ct/StlcData.md) | STLC + bool/積/和 | `progress`、`preservation`、四個 canonical forms |
+ | `Ct.StlcFix` | [`StlcFix.lean`](Ct/StlcFix.lean) | [`StlcFix.md`](Ct/StlcFix.md) | STLC + `let`/`fix` | `progress`、`preservation`、`loop`（良型發散） |
+-| `Ct.SystemF` | [`SystemF.lean`](Ct/SystemF.lean) | [`SystemF.md`](Ct/SystemF.md) | explicit System F | `progress`（preservation 待補） |
++| `Ct.SystemF` | [`SystemF.lean`](Ct/SystemF.lean) | [`SystemF.md`](Ct/SystemF.md) | explicit System F | `progress`、`preservation`、`type_safety` |
+ | `Ct.Temporal` | [`Temporal.lean`](Ct/Temporal.lean) | [`Temporal.md`](Ct/Temporal.md) | Kripke + LTL + 不變式 | `safety_of_invariant`、`mutex_safe` |
+ | `Ct.ModelChecking` | [`ModelChecking.lean`](Ct/ModelChecking.lean) | [`ModelChecking.md`](Ct/ModelChecking.md) | CTL 有限模型檢查 | `sat_iff`（已證） |
+ 
+@@ -390,13 +390,11 @@ flowchart TD
+ 
+ **尚未涵蓋**（依難度）：
+ 
+-1. System F 的 **preservation**（需型別層 renaming/substitution composition 引理，
+-   見 [`SystemF.md`](Ct/SystemF.md) §5）
+-2. STLC 的**強正規化**（Tait 的 logical relations；注意 `StlcFix` 的 `loop`
++1. STLC 的**強正規化**（Tait 的 logical relations；注意 `StlcFix` 的 `loop`
+    正是「為什麼必須先刪掉 `fix`」的反例）
+-3. **參數性**（parametricity）——System F 良型項的「免費定理」
+-4. 正規語言的 **pumping lemma** 與 DFA 極小化
+-5. LTL／CTL 的**互模擬**（bisimulation）與表達力比較
++2. **參數性**（parametricity）——System F 良型項的「免費定理」
++3. 正規語言的 **pumping lemma** 與 DFA 極小化
++4. LTL／CTL 的**互模擬**（bisimulation）與表達力比較
+ 
+ 各模組的 `.md` 檔尾都附練習，從「加一個型別建構子重跑證明」到
+-「補完 System F preservation」都可以直接在這個 codebase 上動手。
++「為 System F 加上存在型別」都可以直接在這個 codebase 上動手。
